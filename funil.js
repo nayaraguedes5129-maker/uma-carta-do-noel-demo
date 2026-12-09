@@ -216,13 +216,31 @@ function listen(text) {
 }
 
 function preview() {
-  screen('Veja a abertura de ' + data.nome).focus();
-  const first=scenes(data)[0];
-  const canvas=element('canvas','',{id:'preview-canvas',width:360,height:640});
-  canvas.setAttribute('aria-label',first.slice(0,3).join('. '));
-  drawCard(canvas,first);
-  stage.append(canvas, buttons(action('Ouvir a abertura',()=>listen(first.slice(1,3).join(' ')),'secondary'),
-    action('Continuar para o pedido',checkout), action('Editar respostas',()=>go(0),'secondary')));
+  screen('Prévia do recado de ' + data.nome).focus();
+  const sequence = scenes(data);
+  let current = 0;
+  const canvas = element('canvas', '', {id:'preview-canvas', width:360, height:640});
+  const caption = element('p', '', {className:'preview'});
+  caption.setAttribute('aria-live', 'polite');
+  const previous = action('Cena anterior', () => show(current - 1), 'secondary');
+  const next = action('Próxima cena', () => show(current + 1), 'secondary');
+
+  function show(index) {
+    current = index;
+    const [label, title, text] = sequence[index];
+    caption.textContent = (index + 1) + ' de ' + sequence.length + ' · ' + label + '. ' + title + ' ' + text;
+    canvas.setAttribute('aria-hidden', 'true');
+    drawCard(canvas, sequence[index]);
+    previous.hidden = index === 0;
+    next.hidden = index === sequence.length - 1;
+    if (previous.hidden && document.activeElement === previous) next.focus();
+    if (next.hidden && document.activeElement === next) previous.focus();
+  }
+
+  stage.append(canvas, caption, buttons(previous, next,
+    action('Ouvir esta cena', () => listen(sequence[current].slice(1, 3).join(' ')), 'secondary')),
+    buttons(action('Continuar para o pedido', checkout), action('Editar respostas', () => go(0), 'secondary')));
+  show(0);
 }
 
 function checkout() {
@@ -231,8 +249,6 @@ function checkout() {
   stage.append(element('p','Recado e certificado de ' + data.nome + ' · ' + brl(offer.price)),
     element('p','Pagamento desativado. Use dados fictícios para simular.'));
   const form=element('form'), list=element('div','',{className:'bump-list'}), total=element('strong');
-  const buyer=element('input','',{id:'responsavel',name:'responsavel',maxLength:50,placeholder:'Ex.: Marina'});
-  form.append(element('label','Nome do responsável (opcional)',{htmlFor:'responsavel'}),buyer);
   for (const [key,label,price,description] of offer.extras) {
     const box=element('input','',{type:'checkbox',name:'extra',value:key,checked:data.extras?.includes(key)||false});
     const copy=element('span',label+' · '+brl(price));
@@ -252,16 +268,25 @@ function checkout() {
     total.textContent='Total demonstrativo '+brl(offer.price+offer.extras.filter(([key])=>extras.includes(key)).reduce((sum,item)=>sum+item[2],0));
   };
   form.append(list,total, buttons(element('button','Simular pedido',{type:'submit'}),action('Voltar à prévia',preview,'secondary')));
-  form.onchange=update;
+  function saveChoices() {
+    const values = new FormData(form);
+    data.extras = values.getAll('extra');
+    for (const key of ['segundo', 'terceiro']) {
+      data[key] = (values.get(key) || '').trim().normalize('NFC');
+    }
+  }
+  form.addEventListener('input', saveChoices);
+  form.addEventListener('change', () => {
+    saveChoices();
+    update();
+  });
   form.onsubmit=event=>{
     event.preventDefault();
-    const values=new FormData(form);
-    data.extras=values.getAll('extra');
+    saveChoices();
     for (const key of ['segundo','terceiro']) {
       if (!data.extras.includes(key)) continue;
-      const name=values.get(key).trim().normalize('NFC');
+      const name=data[key];
       if (!names.test(name)||!/\p{L}/u.test(name)) {status.textContent='Confira o primeiro nome dos recados adicionais.';return;}
-      data[key]=name;
     }
     delivery();
   };
@@ -366,14 +391,15 @@ function printable(kind) {
 
 function delivery() {
   screen('Recado de '+data.nome+' pronto para montar').focus();
-  stage.append(element('p','Pedido simulado. Gere o vídeo ilustrado e abra os arquivos para imprimir ou salvar em PDF.'));
+  stage.append(element('p','Pedido simulado. Baixe o vídeo ilustrado sem áudio, ouça a narração no navegador e salve o certificado em PDF.'));
   const canvas=element('canvas','',{id:'preview-canvas',width:360,height:640});
   drawCard(canvas,scenes(data)[0]);
   stage.append(canvas);
   const items=[
     action('Gerar e baixar vídeo',event=>video(data,event.currentTarget)),
     action('Ouvir o recado',()=>listen(scenes(data).map(scene=>scene.slice(1,3).join('. ')).join('. ')),'secondary'),
-    action('Abrir certificado',()=>printable('certificate'),'secondary')
+    action('Abrir certificado',()=>printable('certificate'),'secondary'),
+    action('Rever o pedido',checkout,'secondary')
   ];
   for (const [key,label] of offer.extras) {
     if (!data.extras.includes(key)) continue;
@@ -382,6 +408,7 @@ function delivery() {
     else items.push(action('Abrir '+label.toLowerCase(),()=>printable(key),'secondary'));
   }
   items.push(action('Criar outro recado',()=>{
+    if ('speechSynthesis' in window) speechSynthesis.cancel();
     for (const key of Object.keys(data)) delete data[key];
     go(0);
   },'secondary'));
