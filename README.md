@@ -48,5 +48,6 @@ Configure no servidor, por variáveis de ambiente:
 | `NOEL_LINK_SECRET` | Segredo aleatório e persistente com pelo menos 32 caracteres |
 | `NOEL_SMTP_HOST`, `NOEL_SMTP_PORT` | Servidor SMTP com TLS implícito, porta padrão 465 |
 | `NOEL_SMTP_FROM`, `NOEL_SMTP_USER`, `NOEL_SMTP_PASSWORD` | Remetente verificado e autenticação SMTP |
+| `NOEL_RESEND_API_KEY`, `NOEL_RESEND_FROM` | Alternativa HTTPS ao SMTP. Use a chave de envio e um endereço de domínio verificado no Resend. Necessária nos planos Railway que bloqueiam SMTP. |
 
 Cadastre o webhook v2 em `/api/hotmart` para os produtos 9206934 e 9207042, com os eventos de compra aprovada, reembolso, chargeback e cancelamento. Os segredos ficam no servidor. Valide em ambiente de teste se o `sck` é devolvido após a aprovação, se o e-mail chega e se a cartinha aparece apenas após aprovação do adicional. Use o mesmo volume persistente e o mesmo segredo de entrega nas atualizações.

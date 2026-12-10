@@ -53,6 +53,8 @@ HOTMART_TOKEN = os.environ.get("NOEL_HOTMART_HOTTOK", "")
 LINK_SECRET = os.environ.get("NOEL_LINK_SECRET", "")
 SMTP_HOST = os.environ.get("NOEL_SMTP_HOST", "")
 SMTP_FROM = os.environ.get("NOEL_SMTP_FROM", "")
+RESEND_KEY = os.environ.get("NOEL_RESEND_API_KEY", "")
+RESEND_FROM = os.environ.get("NOEL_RESEND_FROM", "")
 PRODUCT_ID = "9206934"
 LETTER_PRODUCT_ID = "9207042"
 VOICE = shutil.which("espeak-ng") or shutil.which("espeak")
@@ -389,22 +391,40 @@ def record_hotmart_event(payload):
                 (main["reference"], main["transaction_id"], main["email"]))
 
 
+def send_delivery_email(order):
+    subject = "Seu recado do Papai Noel está pronto"
+    link = PUBLIC_URL + "/#pedido=" + hotmart_delivery_token(order["reference"])
+    body = "Abra seu link para assistir ao vídeo e baixar os arquivos do pedido.\n\n" + link
+    if RESEND_KEY:
+        request = Request("https://api.resend.com/emails", data=json.dumps({
+            "from": RESEND_FROM, "to": [order["email"]], "subject": subject, "text": body,
+        }).encode(), headers={
+            "Authorization": "Bearer " + RESEND_KEY,
+            "Content-Type": "application/json",
+            "Idempotency-Key": "noel-delivery-" + order["reference"],
+        })
+        with urlopen(request, timeout=15) as response:
+            if not json.load(response).get("id"):
+                raise ValueError("Identificador de entrega ausente.")
+        return
+    message = EmailMessage()
+    message["From"] = SMTP_FROM
+    message["To"] = order["email"]
+    message["Subject"] = subject
+    message["Message-ID"] = f'<{order["reference"]}@{urlsplit(PUBLIC_URL).hostname}>'
+    message.set_content(body)
+    with smtplib.SMTP_SSL(SMTP_HOST, int(os.environ.get("NOEL_SMTP_PORT", "465")), timeout=15) as smtp:
+        smtp.login(os.environ["NOEL_SMTP_USER"], os.environ["NOEL_SMTP_PASSWORD"])
+        smtp.send_message(message)
+
+
 def send_pending_email():
     with closing(database()) as connection:
         pending = connection.execute("""SELECT h.reference, h.email FROM hotmart_delivery h
             JOIN pedidos p ON p.reference = h.reference WHERE h.sent = 0 AND p.paid = 1""").fetchall()
         for order in pending:
-            message = EmailMessage()
-            message["From"] = SMTP_FROM
-            message["To"] = order["email"]
-            message["Subject"] = "Seu recado do Papai Noel está pronto"
-            message["Message-ID"] = f'<{order["reference"]}@{urlsplit(PUBLIC_URL).hostname}>'
-            link = PUBLIC_URL + "/#pedido=" + hotmart_delivery_token(order["reference"])
-            message.set_content("Abra seu link para assistir ao vídeo e baixar os arquivos do pedido.\n\n" + link)
             try:
-                with smtplib.SMTP_SSL(SMTP_HOST, int(os.environ.get("NOEL_SMTP_PORT", "465")), timeout=15) as smtp:
-                    smtp.login(os.environ["NOEL_SMTP_USER"], os.environ["NOEL_SMTP_PASSWORD"])
-                    smtp.send_message(message)
+                send_delivery_email(order)
             except (OSError, ValueError):
                 continue
             with connection:
@@ -605,10 +625,12 @@ if __name__ == "__main__":
             sys.exit("Configure MP_ACCESS_TOKEN.")
         if PAYMENT_MODE == "hotmart":
             checkout = urlsplit(HOTMART_CHECKOUT)
+            email_ready = bool(RESEND_FROM) if RESEND_KEY else all((
+                SMTP_HOST, SMTP_FROM, os.environ.get("NOEL_SMTP_USER"), os.environ.get("NOEL_SMTP_PASSWORD")
+            ))
             if (checkout.scheme != "https" or checkout.netloc != "pay.hotmart.com"
                     or not checkout.path.strip("/") or not HOTMART_TOKEN or len(LINK_SECRET) < 32
-                    or not all((SMTP_HOST, SMTP_FROM, os.environ.get("NOEL_SMTP_USER"),
-                                os.environ.get("NOEL_SMTP_PASSWORD")))):
+                    or not email_ready):
                 sys.exit("Configure checkout, webhook e e-mail da Hotmart antes de habilitar esse modo.")
         prepare_database()
         import threading
