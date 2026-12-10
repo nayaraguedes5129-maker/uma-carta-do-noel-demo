@@ -111,7 +111,7 @@ button:disabled{cursor:wait;opacity:.65}
 <h3 id="result-title" tabindex="-1">Confira a prévia</h3>
 <p id="script" class="preview"></p>
 <video id="preview-video" controls playsinline preload="metadata" hidden aria-label="Prévia do vídeo"></video>
-<div class="actions"><button id="preview" type="button">Gerar vídeo de prévia</button><button id="play" class="secondary" type="button">Ouvir o nome</button><button id="checkout-open" class="secondary" type="button">Continuar para o pedido</button><button id="edit" class="secondary" type="button">Editar respostas</button></div>
+<div class="actions"><button id="preview" type="button">Gerar vídeo de prévia</button><button id="play" class="secondary" type="button">Ouvir o nome</button><button id="checkout-open" class="secondary" type="button">Desbloquear vídeo completo</button><button id="edit" class="secondary" type="button">Editar respostas</button></div>
 <p id="status" class="status" role="status"></p>
 </section>
 <section id="delivery" hidden aria-labelledby="delivery-title">
@@ -135,7 +135,7 @@ button:disabled{cursor:wait;opacity:.65}
 <dialog id="checkout" aria-labelledby="checkout-title">
 <h2 id="checkout-title">Seu pedido</h2>
 <p id="checkout-summary"></p>
-<label class="bump"><input type="checkbox" id="add-letter"><span>Cartinha personalizada para imprimir <strong id="extra-price"></strong></span></label>
+<label class="bump" id="letter-control"><input type="checkbox" id="add-letter"><span>Cartinha personalizada para imprimir <strong id="extra-price"></strong></span></label>
 <p class="footnote" id="checkout-mode"></p>
 <p id="checkout-status" class="status" role="status"></p>
 <div class="actions"><button id="finish" type="button">Continuar</button><form method="dialog"><button id="checkout-back" class="secondary">Voltar</button></form></div>
@@ -184,7 +184,12 @@ api('oferta').then(config => {
   get('offer-price').textContent = brl(offer.preco_centavos) + ' · Vídeo e certificado';
   get('extra-price').textContent = '+ ' + brl(offer.adicional_centavos);
   get('mode-note').textContent = offer.demo ? 'Demonstração. Use um nome fictício.' : 'Prévia grátis antes de pagar.';
-  get('checkout-mode').textContent = offer.demo ? 'Demonstração sem cobrança.' : 'Pagamento no ambiente do Mercado Pago.';
+  if (offer.pagamento === 'hotmart') {
+    get('letter-control').style.display = 'none';
+    get('checkout-mode').textContent = 'Pagamento pela Hotmart. Você receberá o link no e-mail informado na compra.';
+  } else {
+    get('checkout-mode').textContent = offer.demo ? 'Demonstração sem cobrança.' : 'Pagamento no ambiente do Mercado Pago.';
+  }
   get('finish').textContent = offer.demo ? 'Simular pagamento aprovado' : 'Ir para pagamento';
 }).catch(() => { get('mode-note').textContent = 'A oferta está temporariamente indisponível.'; });
 
@@ -299,9 +304,13 @@ function updateTotal() {
   get('checkout-summary').textContent = 'Recado e certificado de ' + recado.nome + ' · Total ' + brl(total);
 }
 
-get('checkout-open').addEventListener('click', () => {
+get('checkout-open').addEventListener('click', event => {
   if (!offer) { status.textContent = 'A oferta está sendo carregada. Tente novamente.'; return; }
   stopSpeech();
+  if (offer.pagamento === 'hotmart') {
+    submitOrder(event.currentTarget, status);
+    return;
+  }
   get('checkout-status').textContent = '';
   updateTotal();
   checkout.showModal();
@@ -340,10 +349,9 @@ async function showOrder(token) {
   }
 }
 
-get('finish').addEventListener('click', async event => {
-  const button = event.currentTarget;
+async function submitOrder(button, feedback) {
   button.disabled = get('checkout-back').disabled = true;
-  get('checkout-status').textContent = 'Preparando seu pedido…';
+  feedback.textContent = 'Preparando seu pedido…';
   try {
     const order = await api('pedido', {...recado, carta: get('add-letter').checked});
     if (order.pagamento) { location.assign(order.pagamento); return; }
@@ -351,11 +359,12 @@ get('finish').addEventListener('click', async event => {
     checkout.close();
     showOrder(order.token);
   } catch {
-    get('checkout-status').textContent = 'Não foi possível abrir o pedido. Tente novamente.';
+    feedback.textContent = 'Não foi possível abrir o pedido. Tente novamente.';
   } finally {
     button.disabled = get('checkout-back').disabled = false;
   }
-});
+}
+get('finish').addEventListener('click', event => submitOrder(event.currentTarget, get('checkout-status')));
 
 get('check-payment').onclick = () => showOrder(new URLSearchParams(location.hash.slice(1)).get('pedido'));
 if (orderToken) showOrder(orderToken);

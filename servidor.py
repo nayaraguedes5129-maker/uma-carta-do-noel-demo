@@ -3,14 +3,18 @@ import json
 import os
 import shutil
 import hashlib
+import base64
+import hmac
+import smtplib
 import sqlite3
 import secrets
 import re
 import time
 import uuid
 from contextlib import closing
+from email.message import EmailMessage
 from decimal import Decimal, InvalidOperation
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 from urllib.request import Request, urlopen
 import subprocess
 import sys
@@ -40,9 +44,17 @@ RENDER_SLOTS = BoundedSemaphore(2)
 ORDER_LOCKS = tuple(Lock() for _ in range(16))
 DATA = Path(os.environ.get("NOEL_DATA_DIR", ROOT / "dados"))
 OFFER = json.loads((ROOT / "oferta.json").read_text())
-LIVE = os.environ.get("NOEL_PAGAMENTO", "demo") == "mercadopago"
+PAYMENT_MODE = os.environ.get("NOEL_PAGAMENTO", "demo")
+LIVE = PAYMENT_MODE != "demo"
 MP_TOKEN = os.environ.get("MP_ACCESS_TOKEN", "")
 PUBLIC_URL = os.environ.get("NOEL_PUBLIC_URL", "").rstrip("/")
+HOTMART_CHECKOUT = os.environ.get("NOEL_HOTMART_CHECKOUT", "")
+HOTMART_TOKEN = os.environ.get("NOEL_HOTMART_HOTTOK", "")
+LINK_SECRET = os.environ.get("NOEL_LINK_SECRET", "")
+SMTP_HOST = os.environ.get("NOEL_SMTP_HOST", "")
+SMTP_FROM = os.environ.get("NOEL_SMTP_FROM", "")
+PRODUCT_ID = "9206934"
+LETTER_PRODUCT_ID = "9207042"
 VOICE = shutil.which("espeak-ng") or shutil.which("espeak")
 RETENTION_SECONDS = 30 * 24 * 60 * 60
 
@@ -220,6 +232,15 @@ def prepare_database():
             message TEXT NOT NULL, letter INTEGER NOT NULL, cents INTEGER NOT NULL,
             paid INTEGER NOT NULL, demo INTEGER NOT NULL, created INTEGER NOT NULL
         )""")
+        connection.execute("""CREATE TABLE IF NOT EXISTS hotmart_payment (
+            transaction_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL,
+            product_id TEXT NOT NULL, reference TEXT, email TEXT,
+            revoked INTEGER NOT NULL, received INTEGER NOT NULL
+        )""")
+        connection.execute("""CREATE TABLE IF NOT EXISTS hotmart_delivery (
+            reference TEXT PRIMARY KEY, transaction_id TEXT NOT NULL,
+            email TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0
+        )""")
     purge_expired()
 
 
@@ -229,6 +250,9 @@ def purge_expired():
             "DELETE FROM pedidos WHERE created < ? RETURNING token_hash",
             (int(time.time()) - RETENTION_SECONDS,),
         ).fetchall()
+        connection.execute("DELETE FROM hotmart_payment WHERE received < ?",
+                           (int(time.time()) - RETENTION_SECONDS,))
+        connection.execute("DELETE FROM hotmart_delivery WHERE reference NOT IN (SELECT reference FROM pedidos)")
     for row in expired:
         shutil.rmtree(DATA / row["token_hash"], ignore_errors=True)
 
@@ -243,10 +267,19 @@ def mercado_pago(path, body=None):
         return json.load(response)
 
 
+def hotmart_delivery_token(reference):
+    digest = hmac.digest(LINK_SECRET.encode(), ("entrega:" + reference).encode(), "sha256")
+    return base64.urlsafe_b64encode(digest).decode().rstrip("=")
+
+
 def make_order(message, letter):
     purge_expired()
-    token = secrets.token_urlsafe(32)
-    reference = str(uuid.uuid4())
+    reference = uuid.uuid4().hex if PAYMENT_MODE == "hotmart" else str(uuid.uuid4())
+    if PAYMENT_MODE == "hotmart":
+        token = hotmart_delivery_token(reference)
+        letter = False
+    else:
+        token = secrets.token_urlsafe(32)
     token_hash = hashlib.sha256(token.encode()).hexdigest()
     items = [{"id": "recado", "title": OFFER["marca"] + " · Vídeo e certificado",
               "currency_id": "BRL", "quantity": 1, "unit_price": OFFER["preco_centavos"] / 100}]
@@ -261,6 +294,11 @@ def make_order(message, letter):
                             letter, cents, not LIVE, not LIVE, int(time.time())))
     if not LIVE:
         return {"token": token}
+    if PAYMENT_MODE == "hotmart":
+        checkout = urlsplit(HOTMART_CHECKOUT)
+        parameters = dict(parse_qsl(checkout.query, keep_blank_values=True))
+        parameters["sck"] = reference
+        return {"pagamento": checkout._replace(query=urlencode(parameters)).geturl()}
     return_url = PUBLIC_URL + "/#pedido=" + token
     checkout = mercado_pago("/checkout/preferences", {
         "items": items, "external_reference": reference,
@@ -285,7 +323,7 @@ def find_order(token):
 
 
 def check_payment(order):
-    if order["paid"] or not LIVE:
+    if order["paid"] or PAYMENT_MODE != "mercadopago":
         return bool(order["paid"])
     query = urlencode({"external_reference": order["reference"], "sort": "date_created",
                        "criteria": "desc", "range": "date_created"})
@@ -299,6 +337,81 @@ def check_payment(order):
                 connection.execute("UPDATE pedidos SET paid = 1 WHERE token_hash = ?", (order["token_hash"],))
             return True
     return False
+
+
+def record_hotmart_event(payload):
+    event = payload["event"]
+    if event not in ("PURCHASE_APPROVED", "PURCHASE_REFUNDED", "PURCHASE_CHARGEBACK", "PURCHASE_CANCELED"):
+        return
+    data = payload["data"]
+    purchase = data["purchase"]
+    product = str(data["product"]["id"])
+    if product not in (PRODUCT_ID, LETTER_PRODUCT_ID):
+        return
+    transaction = purchase["transaction"]
+    if not isinstance(transaction, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", transaction):
+        raise ValueError("Transação inválida.")
+    parent = (purchase.get("order_bump") or {}).get("parent_purchase_transaction") or transaction
+    reference = (purchase.get("origin") or {}).get("sck")
+    email = (data.get("buyer") or {}).get("email")
+    revoked = event != "PURCHASE_APPROVED"
+    if product == PRODUCT_ID and not revoked and (
+        not isinstance(reference, str) or not re.fullmatch(r"[0-9a-f]{32}", reference)
+        or not isinstance(email, str) or not re.fullmatch(r"[^@\s,;<>]+@[^@\s,;<>]+", email)
+    ):
+        raise ValueError("Pedido ou e-mail ausente.")
+    with closing(database()) as connection, connection:
+        connection.execute("""INSERT INTO hotmart_payment VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(transaction_id) DO UPDATE SET revoked = MAX(revoked, excluded.revoked),
+            reference = COALESCE(hotmart_payment.reference, excluded.reference),
+            email = COALESCE(hotmart_payment.email, excluded.email)""",
+            (transaction, parent, product, reference, email, revoked, int(time.time())))
+        main = connection.execute("""SELECT * FROM hotmart_payment
+            WHERE transaction_id = ? AND product_id = ?""", (transaction if product == PRODUCT_ID else parent, PRODUCT_ID)).fetchone()
+        if main is None or not main["reference"]:
+            return
+        order = connection.execute("SELECT token_hash FROM pedidos WHERE reference = ? AND demo = 0",
+                                   (main["reference"],)).fetchone()
+        if order is None:
+            return
+        delivery = connection.execute("SELECT transaction_id FROM hotmart_delivery WHERE reference = ?",
+                                      (main["reference"],)).fetchone()
+        if delivery and delivery["transaction_id"] != main["transaction_id"]:
+            return
+        letter = connection.execute("""SELECT 1 FROM hotmart_payment
+            WHERE parent_id = ? AND product_id = ? AND revoked = 0""",
+            (main["transaction_id"], LETTER_PRODUCT_ID)).fetchone()
+        connection.execute("UPDATE pedidos SET paid = ?, letter = ? WHERE token_hash = ?",
+                           (not main["revoked"], bool(letter), order["token_hash"]))
+        if not main["revoked"] and main["email"]:
+            connection.execute("""INSERT OR IGNORE INTO hotmart_delivery
+                (reference, transaction_id, email) VALUES (?, ?, ?)""",
+                (main["reference"], main["transaction_id"], main["email"]))
+
+
+def send_pending_email():
+    with closing(database()) as connection:
+        pending = connection.execute("""SELECT h.reference, h.email FROM hotmart_delivery h
+            JOIN pedidos p ON p.reference = h.reference WHERE h.sent = 0 AND p.paid = 1""").fetchall()
+        for order in pending:
+            message = EmailMessage()
+            message["From"] = SMTP_FROM
+            message["To"] = order["email"]
+            message["Subject"] = "Seu recado do Papai Noel está pronto"
+            message["Message-ID"] = f'<{order["reference"]}@{urlsplit(PUBLIC_URL).hostname}>'
+            link = PUBLIC_URL + "/#pedido=" + hotmart_delivery_token(order["reference"])
+            message.set_content("Abra seu link para assistir ao vídeo e baixar os arquivos do pedido.\n\n" + link)
+            try:
+                with smtplib.SMTP_SSL(SMTP_HOST, int(os.environ.get("NOEL_SMTP_PORT", "465")), timeout=15) as smtp:
+                    smtp.login(os.environ["NOEL_SMTP_USER"], os.environ["NOEL_SMTP_PASSWORD"])
+                    smtp.send_message(message)
+            except (OSError, ValueError):
+                continue
+            with connection:
+                connection.execute("UPDATE hotmart_delivery SET sent = 1, email = '' WHERE reference = ?",
+                                   (order["reference"],))
+                connection.execute("UPDATE hotmart_payment SET email = NULL WHERE reference = ? AND product_id = ?",
+                                   (order["reference"], PRODUCT_ID))
 
 
 def render_letter(name, achievement, wish, gift):
@@ -389,7 +502,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/exemplo.mp4":
             self.send_file((ROOT / "exemplo.mp4").read_bytes(), "video/mp4")
         elif path == "/api/oferta":
-            self.send_json({**OFFER, "demo": not LIVE})
+            self.send_json({**OFFER, "demo": not LIVE, "pagamento": PAYMENT_MODE})
         elif path.startswith("/api/pedido/"):
             parts = path.removeprefix("/api/pedido/").split("/")
             try:
@@ -425,6 +538,25 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self):
+        if self.path == "/api/hotmart":
+            if PAYMENT_MODE != "hotmart" or not hmac.compare_digest(
+                self.headers.get("X-HOTMART-HOTTOK", "").encode(), HOTMART_TOKEN.encode()
+            ):
+                self.send_error(403)
+                return
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 1 <= size <= 65536 or self.headers.get_content_type() != "application/json":
+                    raise ValueError
+                record_hotmart_event(json.loads(self.rfile.read(size)))
+            except (ValueError, TypeError, KeyError, AttributeError):
+                self.send_error(400, "Notificacao invalida")
+                return
+            except sqlite3.Error:
+                self.send_error(503, "Notificacao temporariamente indisponivel")
+                return
+            self.send_json({"recebido": True})
+            return
         if self.path not in ("/api/previa", "/api/pedido"):
             self.send_error(404)
             return
@@ -463,14 +595,32 @@ if __name__ == "__main__":
         missing = [key for key in reusable_scenes() if not (CLIP_ROOT / f"{key}.mp4").is_file()]
         if missing:
             sys.exit("Prepare os trechos com python3 servidor.py --preparar-trechos.")
-        if os.environ.get("NOEL_PAGAMENTO", "demo") not in ("demo", "mercadopago"):
-            sys.exit("NOEL_PAGAMENTO deve ser demo ou mercadopago.")
+        if PAYMENT_MODE not in ("demo", "mercadopago", "hotmart"):
+            sys.exit("NOEL_PAGAMENTO deve ser demo, mercadopago ou hotmart.")
         origin = urlsplit(PUBLIC_URL)
-        if LIVE and (not MP_TOKEN or origin.scheme != "https" or not origin.hostname
+        if LIVE and (origin.scheme != "https" or not origin.hostname
                      or origin.path or origin.query or origin.fragment or origin.username):
-            sys.exit("Configure MP_ACCESS_TOKEN e NOEL_PUBLIC_URL com a origem HTTPS do site.")
+            sys.exit("Configure NOEL_PUBLIC_URL com a origem HTTPS do site.")
+        if PAYMENT_MODE == "mercadopago" and not MP_TOKEN:
+            sys.exit("Configure MP_ACCESS_TOKEN.")
+        if PAYMENT_MODE == "hotmart":
+            checkout = urlsplit(HOTMART_CHECKOUT)
+            if (checkout.scheme != "https" or checkout.netloc != "pay.hotmart.com"
+                    or not checkout.path.strip("/") or not HOTMART_TOKEN or len(LINK_SECRET) < 32
+                    or not all((SMTP_HOST, SMTP_FROM, os.environ.get("NOEL_SMTP_USER"),
+                                os.environ.get("NOEL_SMTP_PASSWORD")))):
+                sys.exit("Configure checkout, webhook e e-mail da Hotmart antes de habilitar esse modo.")
         prepare_database()
         import threading
+        def deliver():
+            while True:
+                try:
+                    send_pending_email()
+                except sqlite3.Error:
+                    pass
+                time.sleep(10)
+        if PAYMENT_MODE == "hotmart":
+            threading.Thread(target=deliver, daemon=True).start()
         def sweep():
             while True:
                 time.sleep(3600)

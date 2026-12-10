@@ -17,7 +17,7 @@ Abra http://127.0.0.1:8000. Use um nome fictício, veja a prévia, escolha se qu
 
 | Onde | O que alterar |
 | --- | --- |
-| `oferta.json` | Marca, título, descrição e preços em centavos. O preço principal inicial é R$ 9,90 e a cartinha opcional custa R$ 2,99. |
+| `oferta.json` | Marca, título, descrição e preços em centavos. O preço principal inicial é R$ 9,90 e a cartinha opcional custa R$ 3,90. |
 | `index.html` | Cores no início do CSS, texto da página e perguntas do quiz. |
 | `exemplo.mp4` | Vídeo de demonstração que aparece na página de venda. |
 | `servidor.py` | Opções aceitas, roteiro da abertura, estilos dos PDFs, prazo de retenção e frases de cada cena. Atualize as opções aqui e no quiz juntos. |
@@ -32,3 +32,21 @@ O Dockerfile serve para hospedagem em um serviço que execute containers, como R
 O código inclui uma integração opcional com o checkout hospedado do Mercado Pago. Para ativar, configure `NOEL_PAGAMENTO=mercadopago`, `MP_ACCESS_TOKEN` com a credencial mantida no servidor e `NOEL_PUBLIC_URL` com a origem HTTPS publicada. O checkout oferece os métodos disponíveis na conta do Mercado Pago. O servidor libera a entrega após consultar a API e conferir referência, status aprovado, moeda e valor. A atualização do pagamento é feita pela página de entrega. Este pacote não configura uma conta, domínio, cobrança, webhook ou serviço de e-mail. Valide a volta do checkout e a aprovação de um pedido de teste em sua conta antes de abrir vendas. O link individual é disponibilizado na própria página.
 
 Documentação do [Checkout Pro](https://www.mercadopago.com.br/developers/pt/reference/online-payments/checkout-pro-preferences/create-preference/post) e da [consulta do pagamento](https://www.mercadopago.com.br/developers/pt/reference/online-payments/checkout-pro-preferences/search-payments/get).
+
+## Hotmart e envio por e-mail
+
+O checkout Hotmart é aberto pelo botão de desbloqueio. O código aleatório do pedido vai no parâmetro `sck` e a Hotmart devolve o código no webhook. A cartinha é selecionada no checkout da Hotmart. O aplicativo usa o vínculo com a transação principal para liberar o adicional na mesma página de entrega.
+
+Configure no servidor, por variáveis de ambiente:
+
+| Variável | Valor |
+| --- | --- |
+| `NOEL_PAGAMENTO` | `hotmart` |
+| `NOEL_PUBLIC_URL` | Origem HTTPS do servidor do funil |
+| `NOEL_HOTMART_CHECKOUT` | Link `https://pay.hotmart.com/…` associado ao checkout personalizado |
+| `NOEL_HOTMART_HOTTOK` | Token enviado pelo webhook da Hotmart |
+| `NOEL_LINK_SECRET` | Segredo aleatório e persistente com pelo menos 32 caracteres |
+| `NOEL_SMTP_HOST`, `NOEL_SMTP_PORT` | Servidor SMTP com TLS implícito, porta padrão 465 |
+| `NOEL_SMTP_FROM`, `NOEL_SMTP_USER`, `NOEL_SMTP_PASSWORD` | Remetente verificado e autenticação SMTP |
+
+Cadastre o webhook v2 em `/api/hotmart` para os produtos 9206934 e 9207042, com os eventos de compra aprovada, reembolso, chargeback e cancelamento. Os segredos ficam no servidor. Valide em ambiente de teste se o `sck` é devolvido após a aprovação, se o e-mail chega e se a cartinha aparece apenas após aprovação do adicional. Use o mesmo volume persistente e o mesmo segredo de entrega nas atualizações.
